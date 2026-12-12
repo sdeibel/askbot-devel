@@ -3,6 +3,7 @@ import logging
 import time
 
 from askbot.conf import settings as askbot_settings
+from askbot.utils.client_ip import get_client_ip
 
 
 logger = logging.getLogger('askbot.request_log')
@@ -30,9 +31,9 @@ class RequestLogMiddleware:
         response = self.get_response(request)
         duration = time.monotonic() - start
 
-        # Use X-Forwarded-For when behind a reverse proxy (e.g., nginx)
-        forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
-        ip = forwarded_for.split(',')[0].strip() if forwarded_for else request.META.get('REMOTE_ADDR', '')
+        # Client IP, from X-Forwarded-For only as far as the configured
+        # trusted proxies vouch for it (see askbot.utils.client_ip)
+        ip = get_client_ip(request)
         method = request.method
         status = response.status_code
         user = request.user.username if hasattr(request, 'user') and request.user.is_authenticated else 'anonymous'
@@ -41,10 +42,13 @@ class RequestLogMiddleware:
         parts = [
             'ip=%s' % ip,
             'method=%s' % method,
-            'path=%s' % path,
+            # path and user are client-controlled: %r quotes and escapes
+            # them, so they can't forge fields such as ratelimited=true
+            # or inject newlines into the log that fail2ban reads
+            'path=%r' % path,
             'status=%s' % status,
             'time=%.3fs' % duration,
-            'user=%s' % user,
+            'user=%r' % user,
         ]
         if ratelimited:
             parts.append('ratelimited=true')
