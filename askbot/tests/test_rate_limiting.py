@@ -3,7 +3,7 @@ and content velocity limiting."""
 import time
 from unittest.mock import patch
 
-from django.test import TestCase, RequestFactory
+from django.test import TestCase, RequestFactory, override_settings
 
 from askbot.tests.utils import AskbotTestCase, with_settings
 from askbot.middleware.ratelimit import (
@@ -31,6 +31,13 @@ class RateLimitMiddlewareTests(TestCase):
 
     def tearDown(self):
         _clear_rate_limit_state()
+
+    def _request(self, remote_addr, forwarded_for=None):
+        request = self.factory.get('/')
+        request.META['REMOTE_ADDR'] = remote_addr
+        if forwarded_for is not None:
+            request.META['HTTP_X_FORWARDED_FOR'] = forwarded_for
+        return self.middleware(request)
 
     @with_settings(
         RATE_LIMIT_ENABLED=True,
@@ -73,25 +80,18 @@ class RateLimitMiddlewareTests(TestCase):
         RATE_LIMIT_CACHE_SIZE=1000,
         RATE_LIMIT_BAN_ENABLED=False,
     )
+    @override_settings(ASKBOT_TRUSTED_PROXY_COUNT=1)
     def test_x_forwarded_for_used(self):
-        """Rate limiter should use X-Forwarded-For header when present."""
+        """Behind one trusted proxy, X-Forwarded-For gives the client IP."""
         for i in range(2):
-            request = self.factory.get('/')
-            request.META['REMOTE_ADDR'] = '127.0.0.1'
-            request.META['HTTP_X_FORWARDED_FOR'] = '10.0.0.1'
-            self.middleware(request)
+            self._request(remote_addr='127.0.0.1', forwarded_for='10.0.0.1')
 
         # 3rd request from same forwarded IP should be blocked
-        request = self.factory.get('/')
-        request.META['REMOTE_ADDR'] = '127.0.0.1'
-        request.META['HTTP_X_FORWARDED_FOR'] = '10.0.0.1'
-        response = self.middleware(request)
+        response = self._request(remote_addr='127.0.0.1', forwarded_for='10.0.0.1')
         self.assertEqual(response.status_code, 429)
 
         # But a request from 127.0.0.1 without forwarded header should pass
-        request = self.factory.get('/')
-        request.META['REMOTE_ADDR'] = '127.0.0.1'
-        response = self.middleware(request)
+        response = self._request(remote_addr='127.0.0.1')
         self.assertEqual(response.status_code, 200)
 
     @with_settings(
@@ -101,19 +101,18 @@ class RateLimitMiddlewareTests(TestCase):
         RATE_LIMIT_CACHE_SIZE=1000,
         RATE_LIMIT_BAN_ENABLED=False,
     )
-    def test_x_forwarded_for_multiple_uses_first(self):
-        """When X-Forwarded-For has multiple IPs, use the first one."""
-        for i in range(2):
-            request = self.factory.get('/')
-            request.META['REMOTE_ADDR'] = '127.0.0.1'
-            request.META['HTTP_X_FORWARDED_FOR'] = '10.0.0.1, 10.0.0.2, 10.0.0.3'
-            self.middleware(request)
+    @override_settings(ASKBOT_TRUSTED_PROXY_COUNT=1)
+    def test_x_forwarded_for_multiple_uses_last(self):
+        """Client-supplied entries left of the proxy's own are ignored.
 
-        # 3rd request from same first forwarded IP should be blocked
-        request = self.factory.get('/')
-        request.META['REMOTE_ADDR'] = '127.0.0.1'
-        request.META['HTTP_X_FORWARDED_FOR'] = '10.0.0.1, 10.0.0.2'
-        response = self.middleware(request)
+        Rotating a forged first entry must not evade the limit.
+        """
+        for forged in ('1.1.1.1', '2.2.2.2'):
+            self._request(remote_addr='127.0.0.1',
+                          forwarded_for='%s, 10.0.0.9' % forged)
+
+        response = self._request(remote_addr='127.0.0.1',
+                                 forwarded_for='3.3.3.3, 10.0.0.9')
         self.assertEqual(response.status_code, 429)
 
     @with_settings(
@@ -123,19 +122,45 @@ class RateLimitMiddlewareTests(TestCase):
         RATE_LIMIT_CACHE_SIZE=1000,
         RATE_LIMIT_BAN_ENABLED=False,
     )
+    def test_x_forwarded_for_ignored_without_trusted_proxy(self):
+        """With no trusted proxy configured, X-Forwarded-For is ignored."""
+        for forged in ('1.1.1.1', '2.2.2.2'):
+            self._request(remote_addr='1.2.3.4', forwarded_for=forged)
+
+        response = self._request(remote_addr='1.2.3.4', forwarded_for='3.3.3.3')
+        self.assertEqual(response.status_code, 429)
+
+    @with_settings(
+        RATE_LIMIT_ENABLED=True,
+        RATE_LIMIT_REQUESTS_PER_WINDOW=2,
+        RATE_LIMIT_WINDOW_SECONDS=60,
+        RATE_LIMIT_CACHE_SIZE=1000,
+        RATE_LIMIT_BAN_ENABLED=False,
+    )
+    @override_settings(ASKBOT_TRUSTED_PROXY_COUNT=1)
     def test_empty_x_forwarded_for_fallback(self):
         """Empty X-Forwarded-For should fall back to REMOTE_ADDR."""
         for i in range(2):
-            request = self.factory.get('/')
-            request.META['REMOTE_ADDR'] = '1.2.3.4'
-            request.META['HTTP_X_FORWARDED_FOR'] = ''
-            self.middleware(request)
+            self._request(remote_addr='1.2.3.4', forwarded_for='')
 
         # Should be blocked by REMOTE_ADDR
-        request = self.factory.get('/')
-        request.META['REMOTE_ADDR'] = '1.2.3.4'
-        request.META['HTTP_X_FORWARDED_FOR'] = ''
-        response = self.middleware(request)
+        response = self._request(remote_addr='1.2.3.4', forwarded_for='')
+        self.assertEqual(response.status_code, 429)
+
+    @with_settings(
+        RATE_LIMIT_ENABLED=True,
+        RATE_LIMIT_REQUESTS_PER_WINDOW=2,
+        RATE_LIMIT_WINDOW_SECONDS=60,
+        RATE_LIMIT_CACHE_SIZE=1000,
+        RATE_LIMIT_BAN_ENABLED=False,
+    )
+    @override_settings(ASKBOT_TRUSTED_PROXY_COUNT=1)
+    def test_invalid_x_forwarded_for_fallback(self):
+        """A malformed X-Forwarded-For entry falls back to REMOTE_ADDR."""
+        for bad in ('not-an-ip', '1.2.3.4 ratelimited=true'):
+            self._request(remote_addr='1.2.3.4', forwarded_for=bad)
+
+        response = self._request(remote_addr='1.2.3.4', forwarded_for='junk')
         self.assertEqual(response.status_code, 429)
 
     @with_settings(

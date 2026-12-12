@@ -7,6 +7,7 @@ from django.conf import settings as django_settings
 from django.http import HttpResponse
 
 from askbot.conf import settings as askbot_settings
+from askbot.utils.client_ip import get_client_ip
 
 
 # Module-level state: IP -> deque of timestamps
@@ -45,9 +46,9 @@ class RateLimitMiddleware:
         if not askbot_settings.RATE_LIMIT_ENABLED:
             return self.get_response(request)
 
-        # Use X-Forwarded-For when behind a reverse proxy (e.g., nginx)
-        forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
-        ip = forwarded_for.split(',')[0].strip() if forwarded_for else request.META.get('REMOTE_ADDR', '')
+        # Client IP, from X-Forwarded-For only as far as the configured
+        # trusted proxies vouch for it (see askbot.utils.client_ip)
+        ip = get_client_ip(request)
 
         # Whitelisted IPs bypass rate limiting
         internal_ips = getattr(django_settings, 'ASKBOT_INTERNAL_IPS', None)

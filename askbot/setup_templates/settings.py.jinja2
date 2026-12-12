@@ -151,6 +151,14 @@ MIDDLEWARE = (
     'askbot.middleware.view_log.ViewLogMiddleware',
 )
 
+# Number of reverse proxies in front of Django that append the client address
+# to X-Forwarded-For.  The rate limiter and request log use it to find the real
+# client IP; 0 means use REMOTE_ADDR and ignore the (forgeable) header.
+# Behind a single nginx, set 1 and use
+# "proxy_set_header X-Forwarded-For $remote_addr;" (or $proxy_add_x_forwarded_for).
+# See askbot/utils/client_ip.py.
+ASKBOT_TRUSTED_PROXY_COUNT = 0
+
 ATOMIC_REQUESTS = True
 
 ROOT_URLCONF = os.path.basename(os.path.dirname(__file__)) + '.urls'
